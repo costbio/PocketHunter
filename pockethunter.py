@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import uuid
 from datetime import datetime
@@ -98,6 +99,36 @@ def load_pdb_list(pdb_list_file):
         pdb_files = [line.strip() for line in f.readlines()]
     return pdb_files
 
+#: Columns of ``pockets.csv``, in order. The first five are historical. The
+#: rest are P2Rank fields this function used to drop: ``score`` is P2Rank's
+#: pocket (druggability) score, ``center_x/y/z`` the pocket centre. Both are
+#: needed downstream -- to pick cluster representatives by score and to place
+#: a docking box on a representative pocket -- and could not be recovered from
+#: pockets.csv alone before.
+POCKET_CSV_COLUMNS = ["File name", "Frame", "pocket_index", "probability", "residues",
+                      "pocket_name", "score", "center_x", "center_y", "center_z"]
+
+#: P2Rank writes its prediction CSVs with space-padded column names
+#: ("  rank", " probability", ...). Map our column name -> its name there.
+_P2RANK_FIELDS = {"pocket_index": "  rank", "probability": " probability",
+                  "residues": " residue_ids", "pocket_name": "name", "score": " score",
+                  "center_x": " center_x", "center_y": " center_y", "center_z": " center_z"}
+
+
+def _p2rank_value(row, column):
+    """Value of *column* in a P2Rank predictions row, tolerating unpadded headers."""
+    key = _P2RANK_FIELDS[column]
+    if key in row:
+        return row[key]
+    # Fall back to a whitespace-insensitive lookup: P2Rank's padding has
+    # changed between releases, and a KeyError here would lose the whole run.
+    stripped = key.strip()
+    for k, v in row.items():
+        if k is not None and k.strip() == stripped:
+            return v
+    return ""
+
+
 def merge_to_csv(outfolder, config):
     logger = config['logger']
 
@@ -113,7 +144,7 @@ def merge_to_csv(outfolder, config):
         csvwriter = csv.writer(csvfile)
 
         # Write header
-        csvwriter.writerow(["File name", 'Frame', "pocket_index", "probability", "residues"])
+        csvwriter.writerow(POCKET_CSV_COLUMNS)
 
         # Get a list of all prediction files in the output folder.
         p2rank_output_folder = os.path.join(outfolder, 'p2rank_output')
@@ -137,13 +168,11 @@ def merge_to_csv(outfolder, config):
             with open(predictions_file, 'r') as pred_file:
                 reader = csv.DictReader(pred_file)
                 for row in reader:
-                    pocket_index = row['  rank']  # Pocket index
                     full_name = os.path.basename(predictions_file)[:-4]  # Get the PDB file name as the File name
-                    probability = row[' probability']
-                    residues = row[' residue_ids']
 
                     # Write data to the CSV file
-                    csvwriter.writerow([full_name, frame_number, pocket_index, probability, residues])
+                    csvwriter.writerow([full_name, frame_number]
+                                       + [_p2rank_value(row, c) for c in POCKET_CSV_COLUMNS[2:]])
     return csv_filename
 
 # ==========================================
@@ -259,24 +288,53 @@ def extract_folder(archive_path, destination_path, config):
     except Exception as e:
         logger.error(f"An unexpected error occurred: {e}")
 
-def run_p2rank(pdb_list_file, output_dir, numthreads, novis, compress, overwrite, config):
+def p2rank_executable():
+    """
+    Path of the ``prank`` launcher.
+
+    ``$P2RANK`` wins if it is set, so an installation outside the repository
+    (a system package, or a read-only container image) can be used without
+    editing the source. Otherwise the copy ``first_setup.sh`` puts in
+    ``tools/p2rank/`` is used.
+    """
+    env = os.environ.get('P2RANK')
+    if env:
+        return env
+    dir_path = os.path.dirname(os.path.realpath(__file__))
+    return os.path.join(dir_path, 'tools', 'p2rank', 'prank')
+
+
+def run_p2rank(pdb_list_file, output_dir, numthreads, novis, compress, overwrite, config,
+               p2rank_config=None):
     """Run P2Rank with the specified list of PDB files."""
     try:
         logger = config['logger']
         logger.info(f"Starting P2Rank with {numthreads} threads")
-        dir_path = os.path.dirname(os.path.realpath(__file__))
         p2rank_output_dir = os.path.join(output_dir, 'p2rank_output')
         os.makedirs(p2rank_output_dir, exist_ok=overwrite)
 
-        command = f'{dir_path}/tools/p2rank/prank predict {pdb_list_file} -o {p2rank_output_dir} -threads {numthreads}'
-
+        # No shell: a path containing a space or a shell metacharacter would
+        # otherwise be split or interpreted, and `shell=True` also hid the
+        # exit status behind the shell's.
+        command = [p2rank_executable(), 'predict', pdb_list_file,
+                   '-o', p2rank_output_dir, '-threads', str(numthreads)]
+        if p2rank_config:
+            command += ['-c', p2rank_config]
         if novis == True:
-            command += ' -visualizations 0'
-        logger.info(f"Executing command: {command}")
+            command += ['-visualizations', '0']
+        logger.info(f"Executing command: {' '.join(command)}")
 
-        # Redirect stdout and stderr to DEVNULL to suppress output
-
-        subprocess.call(command, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # P2Rank's output goes to a log file rather than to /dev/null: a
+        # failure here (missing java, unreadable PDB, no write permission)
+        # used to leave nothing but an empty pockets.csv to diagnose it with.
+        log_path = os.path.join(output_dir, 'p2rank.log')
+        with open(log_path, 'w') as log_file:
+            completed = subprocess.run(command, stdout=log_file,
+                                       stderr=subprocess.STDOUT, check=False)
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"P2Rank exited with status {completed.returncode}; "
+                f"its output is in {log_path}")
 
         logger.info(f"P2Rank completed successfully. Output written to {output_dir}")
 
@@ -298,9 +356,49 @@ def run_p2rank(pdb_list_file, output_dir, numthreads, novis, compress, overwrite
 # Functions from cluster.py
 # ==========================================
 
-def optimized_dbscan(df, cols_2cluster, logger):
+def resolve_min_samples(num_frames, min_cluster_frac=None, min_samples=None):
     """
-    Performs optimized DBSCAN on a dataframe to maximize the silhouette coefficient.
+    Minimum cluster size for DBSCAN, in pockets.
+
+    A cluster is a binding site seen again and again across the ensemble, so
+    the floor is expressed as a fraction of the number of conformations
+    (frames), not of the number of pockets: with 1000 conformations and
+    ``min_cluster_frac=0.10``, a site must be found in at least 100 of them.
+
+    :param num_frames: Number of distinct conformations in the input.
+    :param min_cluster_frac: Fraction of *num_frames* a cluster must reach.
+    :param min_samples: Absolute floor; wins over *min_cluster_frac* if given.
+    :return: ``min_samples`` for :class:`~sklearn.cluster.DBSCAN`, never below 2
+        (DBSCAN with ``min_samples=1`` cannot label anything as noise).
+    """
+    if min_samples is not None:
+        return max(2, int(min_samples))
+    if min_cluster_frac is None:
+        raise ValueError("one of min_cluster_frac or min_samples is required")
+    if not 0 < min_cluster_frac <= 1:
+        raise ValueError(f"min_cluster_frac must be in (0, 1], got {min_cluster_frac}")
+    return max(2, math.ceil(num_frames * min_cluster_frac))
+
+
+def dbscan_pockets(df, cols_2cluster, logger, min_cluster_frac=0.10, min_samples=None,
+                   optimize_min_samples=False):
+    """
+    Cluster pockets with DBSCAN, sweeping ``eps`` by silhouette coefficient.
+
+    ``min_samples`` is a *parameter*, not something to be optimised away:
+    it is the minimum recurrence a binding site must show to be reported, so
+    it belongs to the analysis design rather than to the fit. It defaults to
+    10 % of the conformations. Passing ``optimize_min_samples=True`` restores
+    the older behaviour of sweeping it between 0.5 % and 20 % and keeping
+    whatever scored best, which makes the effective threshold differ from
+    protein to protein.
+
+    Both the clustering and the silhouette score use the Hamming metric. They
+    disagreed before -- DBSCAN on Hamming, silhouette on Euclidean -- so the
+    sweep was ranking models by a distance the clustering never used.
+
+    :return: ``(best_model, best_silhouette, df)``; ``best_model`` is None when
+        no setting produced two or more clusters.
     """
     best_silhouette = -1  # Initialize with a value lower than any possible silhouette score
     best_model = None
@@ -313,15 +411,14 @@ def optimized_dbscan(df, cols_2cluster, logger):
     eps_range = np.arange(start=1/num_cols, stop=10/num_cols, step=0.005)
     logger.info(f'Number of frames: {num_frames}')
 
-    # min_samples is the minimum number of samples (frames) each cluster must include.
-    if num_frames > 100:
-        min_samples = math.ceil(num_frames*0.005)
+    if optimize_min_samples:
+        lo = resolve_min_samples(num_frames, 0.005 if num_frames > 100 else 0.02)
+        hi = max(lo + 1, math.ceil(num_frames * 0.2))
+        min_sample_range = [int(s) for s in np.arange(lo, hi, max(1, hi * 0.1))]
     else:
-        min_samples = math.ceil(num_frames*0.02)
-
-    max_samples = math.ceil(num_frames*0.2)
-
-    min_sample_range = np.arange(min_samples, max_samples, max_samples*0.1)
+        min_sample_range = [resolve_min_samples(num_frames, min_cluster_frac, min_samples)]
+    logger.info(f'min_samples candidates: {min_sample_range} '
+                f'(min_cluster_frac={min_cluster_frac}, min_samples={min_samples})')
 
     df.pop('Frame')
 
@@ -335,14 +432,15 @@ def optimized_dbscan(df, cols_2cluster, logger):
             min_sample = int(min_sample)
 
             try:
-                model = DBSCAN(eps=eps, min_samples=min_sample, n_jobs=40, metric='hamming')
+                model = DBSCAN(eps=eps, min_samples=min_sample, n_jobs=-1, metric='hamming')
                 labels = model.fit_predict(df[cols_2cluster])
 
                 # Silhouette score requires at least 2 clusters
                 n_clusters = len(set(labels)) - (1 if -1 in labels else 0) # account for noise points
                 logger.info(f'Optimizing round {optim_count}/{total_optim_count} eps={eps} min_sample={min_sample} num_clusters={n_clusters}')
                 if n_clusters >= 2:
-                    silhouette = silhouette_score(df, labels)
+                    # Same metric as the clustering itself (see docstring).
+                    silhouette = silhouette_score(df[cols_2cluster], labels, metric='hamming')
                     #logger.info(f'Silhouette score: {silhouette}')
 
                     if silhouette > best_silhouette:
@@ -350,11 +448,18 @@ def optimized_dbscan(df, cols_2cluster, logger):
                         best_model = model
                         logger.info(best_silhouette)
             except Exception as e: # Catch potential errors (e.g., all points assigned to noise)
-                logger.info(f"Error with eps={eps}, min_samples={min_samples}: {e}")
+                logger.info(f"Error with eps={eps}, min_samples={min_sample}: {e}")
 
             optim_count += 1
 
     return best_model, best_silhouette, df
+
+
+#: Kept for backward compatibility with callers of the old name. The signature
+#: differs: the new function takes the cluster-size parameters explicitly.
+def optimized_dbscan(df, cols_2cluster, logger):
+    """Deprecated alias of :func:`dbscan_pockets` with the historical sweep."""
+    return dbscan_pockets(df, cols_2cluster, logger, optimize_min_samples=True)
 
 def get_cluster_medoids(data, labels, unique_residues):
     """
@@ -369,6 +474,116 @@ def get_cluster_medoids(data, labels, unique_residues):
             medoid_index = np.argmin(distances.sum(axis=0))
             medoid_indices.append(cluster_points.index[medoid_index])
     return data.loc[medoid_indices]
+
+
+#: The representatives :func:`get_cluster_representatives` picks per cluster.
+#: ``geometric_center``, ``p2rank_score`` and ``boltzmann`` are the three a
+#: cluster is summarised by; ``medoid`` is the Hamming medoid in
+#: residue-membership space, reported as well because it is what earlier
+#: versions of this tool returned.
+REPRESENTATIVE_TYPES = ["geometric_center", "p2rank_score", "boltzmann", "medoid"]
+
+
+def get_cluster_representatives(data, labels, unique_residues, weight_column=None,
+                                score_column="score", logger=None):
+    """
+    Pick the representative pockets of every cluster.
+
+    Three representatives per cluster, each answering a different question
+    about the same binding site:
+
+    * ``geometric_center`` - the pocket whose centre is closest to the mean
+      of the cluster's pocket centres, i.e. the most typically *placed* one.
+      Needs ``center_x/y/z``.
+    * ``p2rank_score`` - the highest-scoring pocket in the cluster, i.e. the
+      most druggable one. Needs *score_column* (P2Rank's ``score``; pass
+      ``"probability"`` to rank by its ligandability probability instead).
+    * ``boltzmann`` - the pocket of the cluster's most stable conformation.
+      Needs *weight_column*: a per-pocket Boltzmann weight (larger = more
+      stable), typically joined in from a conformational-ensemble analysis.
+    * ``medoid`` - the Hamming medoid of the residue-membership vectors.
+
+    A representative is skipped, with a warning, when the column it needs is
+    missing or holds no usable value in that cluster; it is never silently
+    replaced by another kind of pick.
+
+    :param data: Pocket table, indexed per pocket, including the binary
+        residue-membership columns.
+    :param labels: Cluster label per row of *data* (``-1`` = noise).
+    :param unique_residues: The residue-membership column names.
+    :param weight_column: Column holding a Boltzmann weight, or None.
+    :param score_column: Column holding the P2Rank score.
+    :param logger: Optional logger for the skip warnings.
+    :return: A copy of the selected rows with two extra columns, ``cluster``
+        and ``representative_type``. A pocket picked for two reasons appears
+        twice, once per reason.
+    """
+    def _numeric(frame, column):
+        """Column of *frame* as floats, or None if it is absent/unusable."""
+        if column is None or column not in frame.columns:
+            return None
+        values = pd.to_numeric(frame[column], errors='coerce')
+        return None if values.isna().all() else values
+
+    def _warn(message):
+        if logger is not None:
+            logger.warning(message)
+
+    labels = np.asarray(labels)
+    picks = []
+    for cluster_label in sorted({int(l) for l in labels if l != -1}):
+        members = data[labels == cluster_label]
+
+        # --- the pocket nearest the cluster's geometric centre -------------
+        coords = [_numeric(members, c) for c in ('center_x', 'center_y', 'center_z')]
+        if all(c is not None for c in coords):
+            xyz = np.column_stack([c.to_numpy(dtype=float) for c in coords])
+            finite = np.isfinite(xyz).all(axis=1)
+            if finite.any():
+                centroid = xyz[finite].mean(axis=0)
+                distances = np.full(len(members), np.inf)
+                distances[finite] = np.linalg.norm(xyz[finite] - centroid, axis=1)
+                picks.append((cluster_label, 'geometric_center',
+                              members.index[int(np.argmin(distances))]))
+            else:
+                _warn(f'cluster {cluster_label}: no finite pocket centres, '
+                      'skipping the geometric_center representative')
+        else:
+            _warn('pocket centres (center_x/center_y/center_z) are not in the input, '
+                  'skipping the geometric_center representative')
+
+        # --- the most druggable pocket -------------------------------------
+        scores = _numeric(members, score_column)
+        if scores is not None:
+            picks.append((cluster_label, 'p2rank_score', scores.idxmax()))
+        else:
+            _warn(f'column {score_column!r} is not usable in the input, '
+                  'skipping the p2rank_score representative')
+
+        # --- the pocket of the most stable conformation ---------------------
+        weights = _numeric(members, weight_column)
+        if weights is not None:
+            picks.append((cluster_label, 'boltzmann', weights.idxmax()))
+        elif weight_column is None:
+            _warn(f'cluster {cluster_label}: no Boltzmann weights given '
+                  '(--boltzmann), skipping the boltzmann representative')
+        else:
+            _warn(f'column {weight_column!r} is not usable in the input, '
+                  'skipping the boltzmann representative')
+
+        # --- the Hamming medoid of the membership vectors -------------------
+        vectors = members[unique_residues].to_numpy(dtype=float)
+        if len(vectors):
+            total = np.array([[hamming(a, b) for b in vectors] for a in vectors]).sum(axis=0)
+            picks.append((cluster_label, 'medoid', members.index[int(np.argmin(total))]))
+
+    if not picks:
+        return data.iloc[0:0].assign(cluster=[], representative_type=[])
+
+    representatives = data.loc[[index for _, _, index in picks]].copy()
+    representatives['cluster'] = [cluster for cluster, _, _ in picks]
+    representatives['representative_type'] = [kind for _, kind, _ in picks]
+    return representatives
 
 def hierarchical_clustering(data, method='ward', threshold=1.0):
     """
@@ -388,8 +603,62 @@ def sequence_to_binary(sequence, residues_list):
     binary_vector = [1 if res in present else 0 for res in residues_list]
     return pd.Series(binary_vector, index=residues_list)
 
-def perform_clustering(infile, outfolder, method, depth, min_prob, config, hierarchical=False):
+def join_boltzmann_weights(data, boltzmann_csv, logger):
+    """
+    Add a ``boltzmann_weight`` column to a pocket table, from a per-frame CSV.
 
+    The CSV identifies conformations by ``Frame`` (matched against the pocket
+    table's own ``Frame`` column) and carries either ``weight`` (larger =
+    more stable) or ``free_energy`` in kT (smaller = more stable), which is
+    converted as ``weight = exp(-free_energy)``.
+
+    Frames with no entry get NaN and are simply never picked as the Boltzmann
+    representative. A CSV that matches *no* frame at all is an error: it
+    almost always means the frame identifiers were written by a different
+    tool, and silently reporting medoids instead would hide that.
+    """
+    weights = pd.read_csv(boltzmann_csv)
+    if 'Frame' not in weights.columns:
+        raise ValueError(f"{boltzmann_csv}: a 'Frame' column is required")
+    if 'weight' in weights.columns:
+        values = pd.to_numeric(weights['weight'], errors='coerce')
+    elif 'free_energy' in weights.columns:
+        values = np.exp(-pd.to_numeric(weights['free_energy'], errors='coerce'))
+    else:
+        raise ValueError(f"{boltzmann_csv}: either a 'weight' or a 'free_energy' column "
+                         "is required")
+    table = dict(zip(weights['Frame'].astype(str), values))
+    joined = data['Frame'].astype(str).map(table)
+    matched = int(joined.notna().sum())
+    if matched == 0:
+        raise ValueError(f"{boltzmann_csv}: none of its {len(table)} frame ids match the "
+                         f"{data['Frame'].nunique()} frames in the pocket table")
+    logger.info(f'Boltzmann weights: matched {matched} of {len(data)} pockets.')
+    return data.assign(boltzmann_weight=joined)
+
+
+def perform_clustering(infile, outfolder, method, depth, min_prob, config, hierarchical=False,
+                       min_cluster_frac=0.10, min_samples=None, optimize_min_samples=False,
+                       boltzmann=None, score_column='score'):
+    """
+    Cluster the pockets in *infile* and write the clusters and their
+    representatives to *outfolder*.
+
+    :param min_prob: Discard pockets whose P2Rank probability is below this
+        before clustering. ``None`` (the default at the CLI) keeps every
+        pocket: a cryptic site can score low and still be real, so the cut is
+        something to ask for deliberately rather than to get by default.
+    :param min_cluster_frac: Minimum cluster size as a fraction of the number
+        of conformations. See :func:`resolve_min_samples`.
+    :param min_samples: Absolute minimum cluster size; wins over the fraction.
+    :param optimize_min_samples: Sweep the minimum cluster size and keep the
+        best-scoring value instead of fixing it (legacy behaviour).
+    :param boltzmann: Optional CSV with a per-conformation Boltzmann weight,
+        used for the ``boltzmann`` representative. Columns: ``Frame`` and
+        ``weight``; a ``free_energy`` column (in kT) is accepted instead and
+        converted with ``weight = exp(-free_energy)``.
+    :param score_column: Which column ranks "most druggable" in a cluster.
+    """
     logger = config['logger']
 
     if not os.path.exists(outfolder):
@@ -398,7 +667,21 @@ def perform_clustering(infile, outfolder, method, depth, min_prob, config, hiera
     data = pd.read_csv(infile)
 
     # Filter by min_prob
-    data = data[data['probability'] >= min_prob]
+    if min_prob is None:
+        logger.info(f'No probability cut applied; clustering all {len(data)} pockets.')
+    else:
+        before = len(data)
+        data = data[pd.to_numeric(data['probability'], errors='coerce') >= min_prob]
+        logger.info(f'Probability cut at {min_prob}: kept {len(data)} of {before} pockets.')
+    if data.empty:
+        raise ValueError(f"no pockets left to cluster in {infile}"
+                         + ("" if min_prob is None else f" at min_prob={min_prob}"))
+
+    data = data.reset_index(drop=True)
+    weight_column = None
+    if boltzmann is not None:
+        data = join_boltzmann_weights(data, boltzmann, logger)
+        weight_column = 'boltzmann_weight'
 
     all_residues = []
     for index, row in data.iterrows():
@@ -425,14 +708,28 @@ def perform_clustering(infile, outfolder, method, depth, min_prob, config, hiera
         data['Frame_pocket_index'] = data['Frame'].astype(str) + '_' + data['pocket_index'].astype(str)
 
         # Set Frame column as the index.
-        data.set_index('Frame_pocket_index', inplace=True)
+        data = data.set_index('Frame_pocket_index')
 
         data_2cluster = data[['Frame']+list(unique_residues)].copy()
         #data_2cluster.to_csv(os.path.join(outfolder,'data_2cluster.csv')) # For debugging.
 
-        best_model, best_silhouette, __ = optimized_dbscan(data_2cluster, unique_residues, logger)
+        num_frames = int(data['Frame'].nunique())
+        best_model, best_silhouette, __ = dbscan_pockets(
+            data_2cluster, unique_residues, logger, min_cluster_frac=min_cluster_frac,
+            min_samples=min_samples, optimize_min_samples=optimize_min_samples)
 
         logger.info(f"Best Silhouette Score: {best_silhouette}")
+
+        # Every run leaves a summary, successful or not. A clustering that
+        # found nothing used to write no file at all, which from the outside
+        # is indistinguishable from a step that never ran.
+        summary = dict(status='ok' if best_model else 'no_clustering',
+                       n_pockets=int(len(data)), n_frames=num_frames,
+                       min_prob=min_prob, min_cluster_frac=min_cluster_frac,
+                       min_samples=min_samples, optimize_min_samples=optimize_min_samples,
+                       n_residue_columns=len(unique_residues),
+                       silhouette=None, eps=None, dbscan_min_samples=None,
+                       n_clusters=0, noise_fraction=None)
 
         # Get the labels from the best model:
         if best_model:
@@ -464,14 +761,36 @@ def perform_clustering(infile, outfolder, method, depth, min_prob, config, hiera
                     percentage_cluster = (labels == lbl).sum() / len(labels) * 100
                     logger.info(f"Percentage of cluster {lbl}: {percentage_cluster:.2f}%")
             logger.info('Identifying cluster representatives...')
-            medioids = get_cluster_medoids(data, labels, unique_residues)
-            logger.info('Identifying cluster representatives... Done.')
+            representatives = get_cluster_representatives(
+                data, labels, unique_residues, weight_column=weight_column,
+                score_column=score_column, logger=logger)
+            counts = representatives['representative_type'].value_counts().to_dict()
+            logger.info(f'Identifying cluster representatives... Done: {counts}')
             logger.info('Saving cluster representatives to a CSV file...')
-            medioids.to_csv(os.path.join(outfolder,'cluster_representatives.csv'))
+            representatives.to_csv(os.path.join(outfolder,'cluster_representatives.csv'))
+            summary.update(
+                silhouette=float(best_silhouette), eps=float(best_model.eps),
+                dbscan_min_samples=int(best_model.min_samples),
+                n_clusters=int(len({int(l) for l in labels if l != -1})),
+                noise_fraction=float((labels == -1).sum() / len(labels)),
+                representatives=counts)
             logger.info('Clustering complete.')
 
         else:
-            logger.info("No suitable DBSCAN model found (no valid clustering achieved).")
+            # A warning, not an info line: for a protein with a single binding
+            # site no eps yields the two clusters the silhouette score needs,
+            # and the caller has to be able to tell that apart from a crash.
+            logger.warning(
+                "No suitable DBSCAN model found: no eps gave two or more clusters at "
+                f"min_samples from min_cluster_frac={min_cluster_frac}/"
+                f"min_samples={min_samples} over {num_frames} conformations. "
+                "No cluster representatives were written. Consider a smaller "
+                "--min_cluster_frac, or --optimize_min_samples, or --method hierarchical.")
+
+        with open(os.path.join(outfolder, 'clustering_summary.json'), 'w') as fh:
+            json.dump(summary, fh, indent=2, sort_keys=True, default=str)
+            fh.write('\n')
+        return summary
 
 # ==========================================
 # Functions from plot.py
@@ -741,28 +1060,31 @@ def detect_pockets(args, config):
     logger = config['logger']
     pdb_list_file = os.path.join(infolder,'pdb_list.ds')
     novis = args.novis
-    compress = args.novis
+    # --novis used to imply --compress, and compress_folder *deletes* the
+    # folder it archived. Asking not to keep p2rank's visualizations therefore
+    # tarred up and removed the per-structure predictions as well.
+    compress = args.compress
     overwrite = args.overwrite
 
     # Run P2Rank on the PDB list
-    run_p2rank(pdb_list_file, outfolder, numthreads, novis, compress, overwrite, config)
+    run_p2rank(pdb_list_file, outfolder, numthreads, novis, compress, overwrite, config,
+               p2rank_config=getattr(args, 'p2rank_config', None))
 
 def cluster_pockets(args, config):
     """Identifies representative pockets via clustering."""
-    infile = os.path.abspath(args.infile)
-    outfolder = args.outfolder
-    method = args.method
-    depth = args.depth
-    min_prob = args.min_prob
-
     perform_clustering(
-        infile=args.infile,
+        infile=os.path.abspath(args.infile),
         outfolder=args.outfolder,
         method=args.method,
         depth=args.depth,
         min_prob=args.min_prob,
         config=config,
-        hierarchical=args.hierarchical
+        hierarchical=args.hierarchical,
+        min_cluster_frac=args.min_cluster_frac,
+        min_samples=args.min_samples,
+        optimize_min_samples=args.optimize_min_samples,
+        boltzmann=args.boltzmann,
+        score_column=args.score_column,
     )
 
 def plot_clustermap(args):
@@ -773,7 +1095,13 @@ def plot_clustermap(args):
         infolder=infolder
     )
 
-def main():
+def build_parser():
+    """
+    Build the command line parser.
+
+    Separate from :func:`main` so the options and their defaults can be
+    tested without running anything.
+    """
     # Initialize argument parser
     parser = argparse.ArgumentParser(
         description="CLI tool to identify representative small-molecular binding pockets "
@@ -783,6 +1111,34 @@ def main():
 
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
+    def add_clustering_arguments(target):
+        """Options shared by `cluster_pockets` and the clustering step of `full_pipeline`."""
+        # No default cut: a cryptic pocket can score below any fixed threshold
+        # and still be the one worth finding, and a filter applied before
+        # clustering cannot be undone afterwards. Ask for it explicitly.
+        target.add_argument("--min_prob", type=float, default=None,
+                            help="Discard pockets whose p2rank ligand-binding probability is "
+                                 "below this before clustering (default: no cut).")
+        target.add_argument("--min_cluster_frac", type=float, default=0.10,
+                            help="Minimum cluster size as a fraction of the number of "
+                                 "conformations: a binding site must recur in at least this "
+                                 "share of them (default: 0.10).")
+        target.add_argument("--min_samples", type=int, default=None,
+                            help="Minimum cluster size as an absolute number of pockets. "
+                                 "Overrides --min_cluster_frac.")
+        target.add_argument("--optimize_min_samples", action='store_true',
+                            help="Sweep the minimum cluster size (0.5-20%% of conformations) "
+                                 "and keep the best silhouette score, instead of fixing it. "
+                                 "The effective threshold then varies per protein.")
+        target.add_argument("--boltzmann", type=str, default=None,
+                            help="CSV with a per-conformation Boltzmann weight, used to pick "
+                                 "the most stable conformation of each cluster. Columns: "
+                                 "'Frame' plus either 'weight' or 'free_energy' (kT).")
+        target.add_argument("--score_column", type=str, default="score",
+                            choices=["score", "probability"],
+                            help="Which p2rank column ranks druggability within a cluster "
+                                 "(default: score).")
+
     # Full pipeline
     parser_full = subparsers.add_parser("full_pipeline", help="Full pipeline for pocket prediction.")
     parser_full.add_argument("--xtc", required=True, help="Input XTC trajectory file.")
@@ -790,7 +1146,10 @@ def main():
     parser_full.add_argument("--depth", type=int, default=4, help="Clustering depth.")
     parser_full.add_argument("--method", type=str,  default="dbscan", choices=["hierarchical","dbscan"],
                                 help='Clustering method. Choose between hierarchical and dbscan.')
-    parser_full.add_argument("--min_prob",type=float, default=0.5, help="Minimum ligand-binding probability for clustering (default: 0.5).")
+    add_clustering_arguments(parser_full)
+    parser_full.add_argument("--p2rank_config", type=str, default=None,
+                             help="p2rank configuration to run with (-c), e.g. 'alphafold' "
+                                  "for AlphaFold models whose B-factors hold pLDDT.")
     parser_full.add_argument('--novis', action='store_true', help='Do not keep visualizations generated by p2rank.')
     parser_full.add_argument('--compress', action='store_true', help='Compress p2rank output directory.')
     parser_full.add_argument("--numthreads", type=int, default=4, help="Number of parallel threads (default: 4)."),
@@ -814,7 +1173,12 @@ def main():
     parser_detect.add_argument('--infolder', type=str, help='Input folder containing PDB files (should be generated by extract_to_pdb).')
     parser_detect.add_argument('--outfolder', type=str, help='Output folder.')
     parser_detect.add_argument('--novis', action='store_true', help='Do not keep visualizations generated by p2rank.')
-    parser_detect.add_argument('--compress', action='store_true', help='Compress p2rank output directory.')
+    parser_detect.add_argument('--compress', action='store_true',
+                               help='Compress the p2rank output directory into a .tar.gz '
+                                    '(the uncompressed folder is then deleted).')
+    parser_detect.add_argument("--p2rank_config", type=str, default=None,
+                               help="p2rank configuration to run with (-c), e.g. 'alphafold' "
+                                    "for AlphaFold models whose B-factors hold pLDDT.")
     parser_detect.add_argument('--overwrite', action='store_true', help='Overwrite existing output directory.')
 
     # Cluster pockets
@@ -827,7 +1191,7 @@ def main():
     parser_cluster.add_argument("--depth", type=int, default=4,
                                 help='Clustering depth parameter for identification of representatives pockets from '
                                 'hierarchical clustering.')
-    parser_cluster.add_argument("--min_prob",type=float, default=0.5, help="Minimum ligand-binding probability for clustering (default: 0.5).")
+    add_clustering_arguments(parser_cluster)
     parser_cluster.add_argument('--hierarchical', action='store_true', help='Perform hierarchical clustering within DBSCAN clusters.')
     parser_cluster.add_argument('--overwrite', action='store_true', help='Overwrite existing output directory.')
 
@@ -835,6 +1199,11 @@ def main():
     parser_plot = subparsers.add_parser("plot_clustermap", help="Generate cluster map visualization from clustering results.")
     parser_plot.add_argument("--infolder", type=str, help='Input folder containing clustering results (output from cluster_pockets).')
 
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     if args.command is None:
