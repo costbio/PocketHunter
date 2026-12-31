@@ -567,3 +567,115 @@ def test_p2rank_is_called_without_a_shell(tmp_path, config, monkeypatch):
     assert "/opt/my tools/prank" in recorded["command"]
     assert "list with space.ds" in recorded["command"]
     assert recorded["command"][recorded["command"].index("-c") + 1] == "alphafold"
+
+
+# ==========================================
+# Ensemble docking
+# ==========================================
+
+def test_parse_smina_affinity_takes_the_best_mode():
+    """The score of a run is its best pose, whatever order SMINA printed."""
+    stdout = (
+        "mode |   affinity | dist from best mode\n"
+        "-----+------------+----------------------\n"
+        "1       -8.4       0.000      0.000\n"
+        "2       -7.9       1.234      2.345\n"
+        "3       -6.1       2.000      3.000\n")
+    assert ph.parse_smina_affinity(stdout) == -8.4
+
+
+def test_parse_smina_affinity_returns_none_without_a_pose():
+    """An empty table is 'no pose', not a score of zero."""
+    stdout = ("mode |   affinity | dist from best mode\n"
+              "-----+------------+----------------------\n")
+    assert ph.parse_smina_affinity(stdout) is None
+
+
+def test_receptor_for_site_strips_the_predictions_suffix(tmp_path):
+    """pockets.csv names the P2Rank CSV; the receptor is that name without it."""
+    pdb = tmp_path / "samples_md_equil_30.pdb"
+    pdb.write_text("ATOM\n")
+    row = {"File name": "samples_md_equil_30.pdb_predictions", "Frame": 30}
+    assert ph.receptor_for_site(row, str(tmp_path)) == str(pdb)
+
+
+def test_receptor_for_site_falls_back_to_the_frame_number(tmp_path):
+    """A missing/renamed File name must not lose the pocket: Frame still finds it."""
+    pdb = tmp_path / "traj_7.pdb"
+    pdb.write_text("ATOM\n")
+    row = {"File name": "", "Frame": 7}
+    assert ph.receptor_for_site(row, str(tmp_path)) == str(pdb)
+
+
+def test_receptor_for_site_returns_none_when_absent(tmp_path):
+    row = {"File name": "nowhere_1.pdb_predictions", "Frame": 1}
+    assert ph.receptor_for_site(row, str(tmp_path)) is None
+
+
+def test_collect_ligands_is_sorted_and_filtered(tmp_path):
+    """Run order must not depend on the filesystem, and junk must be skipped."""
+    for name in ("b.sdf", "a.smi", "notes.txt", "c.pdbqt"):
+        (tmp_path / name).write_text("x")
+    names = [os.path.basename(p) for p in ph.collect_ligands(str(tmp_path))]
+    assert names == ["a.smi", "b.sdf", "c.pdbqt"]
+
+
+def test_summarise_keeps_the_best_conformation_per_cluster(config):
+    """Ensemble docking reports the best score in a site and which frame gave it."""
+    scores = pd.DataFrame([
+        {"ligand": "CBT", "cluster": 0, "representative_type": "medoid",
+         "Frame": 10, "receptor": "f_10.pdb", "affinity": -6.2, "status": "ok"},
+        {"ligand": "CBT", "cluster": 0, "representative_type": "p2rank_score",
+         "Frame": 44, "receptor": "f_44.pdb", "affinity": -9.1, "status": "ok"},
+        {"ligand": "CBT", "cluster": 1, "representative_type": "medoid",
+         "Frame": 3, "receptor": "f_3.pdb", "affinity": -5.0, "status": "ok"},
+    ])
+    summary = ph.summarise_ensemble_docking(scores, config['logger'])
+    best = summary[summary['cluster'] == 0].iloc[0]
+    assert best['best_affinity'] == -9.1
+    assert best['best_frame'] == 44
+    assert best['n_conformations'] == 2
+    assert len(summary) == 2
+
+
+def test_summarise_ignores_failed_runs(config):
+    """A timed-out run must not be read as a score."""
+    scores = pd.DataFrame([
+        {"ligand": "L", "cluster": 0, "representative_type": "medoid", "Frame": 1,
+         "receptor": "a.pdb", "affinity": "", "status": "timeout"},
+        {"ligand": "L", "cluster": 0, "representative_type": "medoid", "Frame": 2,
+         "receptor": "b.pdb", "affinity": -7.0, "status": "ok"},
+    ])
+    summary = ph.summarise_ensemble_docking(scores, config['logger'])
+    assert len(summary) == 1
+    assert summary.iloc[0]['best_affinity'] == -7.0
+    assert summary.iloc[0]['n_conformations'] == 1
+
+
+def test_summarise_without_any_success_is_empty_not_wrong(config):
+    scores = pd.DataFrame([
+        {"ligand": "L", "cluster": 0, "representative_type": "medoid", "Frame": 1,
+         "receptor": "a.pdb", "affinity": "", "status": "no pose"}])
+    summary = ph.summarise_ensemble_docking(scores, config['logger'])
+    assert summary.empty
+
+
+def test_dock_ensemble_parser_defaults():
+    """The docking defaults are part of the method; pin them."""
+    args = ph.build_parser().parse_args(
+        ["dock_ensemble", "--sites", "s.csv", "--pdbfolder", "p",
+         "--ligands", "l", "--outfolder", "o"])
+    assert args.box_size == 22.0
+    assert args.exhaustiveness == 8
+    assert args.seed == 42
+    assert args.scoring == "vina"
+    assert args.representative_type is None
+
+
+def test_perform_ensemble_docking_rejects_sites_without_centres(tmp_path, config):
+    """A sites file from an older run has no centres; say so instead of guessing one."""
+    sites = tmp_path / "pockets.csv"
+    pd.DataFrame([{"File name": "a.pdb_predictions", "Frame": 1}]).to_csv(sites, index=False)
+    with pytest.raises(ValueError, match="center_x"):
+        ph.perform_ensemble_docking(str(sites), str(tmp_path), str(tmp_path),
+                                    str(tmp_path / "out"), config)

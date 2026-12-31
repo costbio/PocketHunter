@@ -13,6 +13,7 @@ import re
 import tarfile
 import math
 from collections import Counter
+from multiprocessing.pool import ThreadPool
 
 # External libraries
 import mdtraj as md
@@ -993,6 +994,397 @@ def generate_clustermap(infolder, config=None):
 # Main Execution / Subcommand Wrappers
 # ==========================================
 
+# ==========================================
+# Ensemble docking (SMINA)
+# ==========================================
+
+#: Columns written to ``docking_scores.csv`` - one row per docked pair.
+DOCKING_CSV_COLUMNS = ["ligand", "cluster", "representative_type", "Frame",
+                       "receptor", "pocket_name", "center_x", "center_y", "center_z",
+                       "p2rank_score", "probability", "affinity", "pose_file", "status"]
+
+#: File extensions SMINA/OpenBabel read as a ligand.
+_LIGAND_EXTENSIONS = ('.sdf', '.mol2', '.mol', '.pdb', '.pdbqt', '.smi', '.smiles')
+
+
+def smina_executable():
+    """
+    Path of the ``smina`` binary.
+
+    ``$SMINA`` wins if it is set, so a build outside the usual places can be
+    used without editing the source. Otherwise the first ``smina`` on ``PATH``
+    is taken, then ``~/opt/bin/smina``.
+    """
+    env = os.environ.get('SMINA')
+    if env:
+        return env
+    found = shutil.which('smina')
+    if found:
+        return found
+    return os.path.join(os.path.expanduser('~'), 'opt', 'bin', 'smina')
+
+
+def obabel_executable():
+    """Path of the ``obabel`` binary, or None when it is not installed.
+
+    ``$OBABEL`` wins if it is set. OpenBabel is optional: without it the
+    receptor PDB is handed to SMINA as it is, which skips protonation.
+    """
+    env = os.environ.get('OBABEL')
+    if env:
+        return env
+    return shutil.which('obabel')
+
+
+def prepare_receptor(pdb_file, out_file, obabel, logger, ph=7.4):
+    """
+    Convert one receptor PDB into the PDBQT SMINA docks against.
+
+    Hydrogens are added at *ph* so the polar-hydrogen positions the scoring
+    function needs are defined; ``-xr`` marks the output rigid, which drops
+    the torsion tree a flexible-ligand PDBQT would carry.
+
+    Falls back to returning *pdb_file* itself when OpenBabel is missing or
+    fails: SMINA reads PDB directly, so the run goes on without protonation
+    rather than stopping. The caller is warned, once per receptor.
+
+    :return: Path of the file to give SMINA as ``-r``.
+    """
+    if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
+        return out_file
+    if obabel is None:
+        logger.warning('OpenBabel not found: docking %s without added hydrogens. '
+                       'Install openbabel for a protonated receptor.',
+                       os.path.basename(pdb_file))
+        return pdb_file
+    command = [obabel, '-ipdb', pdb_file, '-opdbqt', '-O', out_file,
+               '-xr', '-p', str(ph)]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0 or not os.path.exists(out_file) or os.path.getsize(out_file) == 0:
+        logger.warning('OpenBabel failed on receptor %s (%s); using the raw PDB.',
+                       os.path.basename(pdb_file), result.stderr.strip()[:200])
+        return pdb_file
+    return out_file
+
+
+def prepare_ligand(ligand_file, out_file, obabel, logger, ph=7.4):
+    """
+    Convert one ligand into a 3D, protonated PDBQT.
+
+    SMILES input (``.smi``/``.smiles``) gets ``--gen3d``: it has no
+    coordinates, and docking a flat or empty conformer is silently wrong
+    rather than an error. Files that already hold 3D coordinates are only
+    protonated and converted.
+
+    :return: Path of the file to give SMINA as ``-l``, or None on failure.
+    """
+    if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
+        return out_file
+    extension = os.path.splitext(ligand_file)[1].lower()
+    if extension == '.pdbqt':
+        return ligand_file
+    if obabel is None:
+        logger.warning('OpenBabel not found: passing %s to SMINA unconverted.',
+                       os.path.basename(ligand_file))
+        return ligand_file
+    command = [obabel, ligand_file, '-opdbqt', '-O', out_file, '-p', str(ph)]
+    if extension in ('.smi', '.smiles'):
+        command += ['--gen3d']
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0 or not os.path.exists(out_file) or os.path.getsize(out_file) == 0:
+        logger.error('OpenBabel failed to prepare ligand %s: %s',
+                     os.path.basename(ligand_file), result.stderr.strip()[:300])
+        return None
+    return out_file
+
+
+def collect_ligands(ligands_path):
+    """
+    List the ligand files to dock.
+
+    *ligands_path* is either one ligand file or a directory of them. A
+    directory is read non-recursively and sorted, so the run order - and so
+    the output order - does not depend on the filesystem.
+    """
+    if os.path.isdir(ligands_path):
+        files = [os.path.join(ligands_path, name)
+                 for name in sorted(os.listdir(ligands_path))
+                 if name.lower().endswith(_LIGAND_EXTENSIONS)]
+        return files
+    return [ligands_path] if os.path.exists(ligands_path) else []
+
+
+def receptor_for_site(row, pdbfolder):
+    """
+    Path of the conformation a pocket row was found in.
+
+    ``pockets.csv`` stores the P2Rank predictions file in ``File name``
+    (``<frame>.pdb_predictions``), so the structure is that name without the
+    ``_predictions`` suffix. ``Frame`` is used as a fallback when the column
+    is missing or the file is not where the name says.
+
+    :return: Path of the receptor PDB, or None when it cannot be found.
+    """
+    name = str(row.get('File name', '') or '')
+    if name:
+        candidate = re.sub(r'_predictions$', '', name)
+        if not candidate.endswith('.pdb'):
+            candidate += '.pdb'
+        path = os.path.join(pdbfolder, os.path.basename(candidate))
+        if os.path.exists(path):
+            return path
+    frame = row.get('Frame', None)
+    if frame is not None and str(frame) != 'nan':
+        matches = sorted(glob.glob(os.path.join(pdbfolder, f'*_{int(float(frame))}.pdb')))
+        if matches:
+            return matches[0]
+    return None
+
+
+def parse_smina_affinity(stdout):
+    """
+    Best affinity, in kcal/mol, from SMINA's stdout.
+
+    SMINA prints a table of modes ordered by affinity, so the first data row
+    is the best pose. Returns None when no mode was written - an empty table
+    means the run produced no pose, which must not be read as a score of 0.
+    """
+    best = None
+    for line in stdout.splitlines():
+        match = re.match(r'^\s*(\d+)\s+(-?\d+\.?\d*)\s', line)
+        if match:
+            value = float(match.group(2))
+            if best is None or value < best:
+                best = value
+    return best
+
+
+def run_smina_job(job):
+    """
+    Dock one ligand into one pocket of one conformation.
+
+    Runs as a worker, so it takes and returns plain data and never raises:
+    a failed pair is reported with ``status`` and an empty ``affinity``,
+    which keeps one bad pocket from losing the whole run.
+    """
+    command = [job['smina'],
+               '-r', job['receptor_file'],
+               '-l', job['ligand_file'],
+               '--center_x', f"{job['center_x']:.3f}",
+               '--center_y', f"{job['center_y']:.3f}",
+               '--center_z', f"{job['center_z']:.3f}",
+               '--size_x', f"{job['box_size']:.1f}",
+               '--size_y', f"{job['box_size']:.1f}",
+               '--size_z', f"{job['box_size']:.1f}",
+               '--exhaustiveness', str(job['exhaustiveness']),
+               '--num_modes', str(job['num_modes']),
+               '--seed', str(job['seed']),
+               '--scoring', job['scoring'],
+               '--cpu', '1',
+               '-o', job['pose_file'],
+               '--quiet']
+    record = dict(job['record'])
+    try:
+        result = subprocess.run(command, capture_output=True, text=True,
+                                timeout=job['timeout'])
+    except subprocess.TimeoutExpired:
+        record.update(affinity='', status='timeout')
+        return record
+    except OSError as error:
+        record.update(affinity='', status=f'error: {error}')
+        return record
+
+    affinity = parse_smina_affinity(result.stdout)
+    if affinity is None:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        record.update(affinity='',
+                      status='no pose' + (f': {detail[-1][:120]}' if detail else ''))
+        return record
+    record.update(affinity=affinity, status='ok')
+    return record
+
+
+def summarise_ensemble_docking(scores, logger):
+    """
+    Collapse the per-pair scores into the ensemble result.
+
+    Ensemble docking asks one question of a whole set of conformations: what
+    is the best a ligand achieves in this binding site anywhere in the
+    ensemble. So each (ligand, cluster) pair is reduced to its minimum
+    affinity, and the conformation that produced it is kept - that frame is
+    the structure to look at, and without it the number cannot be traced back.
+
+    :return: DataFrame with one row per ligand and pocket cluster.
+    """
+    usable = scores[scores['status'] == 'ok'].copy()
+    if usable.empty:
+        logger.warning('No successful docking runs to summarise.')
+        return pd.DataFrame(columns=['ligand', 'cluster', 'best_affinity',
+                                     'best_frame', 'best_receptor',
+                                     'best_representative_type', 'mean_affinity',
+                                     'n_conformations'])
+    usable['affinity'] = pd.to_numeric(usable['affinity'], errors='coerce')
+    usable = usable.dropna(subset=['affinity'])
+
+    rows = []
+    for (ligand, cluster), group in usable.groupby(['ligand', 'cluster'], dropna=False):
+        best = group.loc[group['affinity'].idxmin()]
+        rows.append({'ligand': ligand,
+                     'cluster': cluster,
+                     'best_affinity': best['affinity'],
+                     'best_frame': best['Frame'],
+                     'best_receptor': best['receptor'],
+                     'best_representative_type': best['representative_type'],
+                     'mean_affinity': group['affinity'].mean(),
+                     'n_conformations': group['receptor'].nunique()})
+    summary = pd.DataFrame(rows).sort_values(['ligand', 'best_affinity'])
+    return summary
+
+
+def perform_ensemble_docking(sites_file, pdbfolder, ligands_path, outfolder, config,
+                             representative_type=None, box_size=22.0, exhaustiveness=8,
+                             num_modes=9, seed=42, scoring='vina', numthreads=4,
+                             timeout=1800, ph=7.4):
+    """
+    Dock a ligand set into every pocket of a conformational ensemble.
+
+    *sites_file* is a CSV carrying a pocket centre per row - either
+    ``cluster_representatives.csv`` (the representatives of each pocket
+    cluster: the normal ensemble-docking input) or ``pockets.csv`` (every
+    predicted pocket). The same function therefore runs the single-structure
+    control: point it at the pockets of one conformation and nothing else
+    changes, so ensemble and control differ only in how many structures they
+    were given.
+
+    :return: (scores DataFrame, summary DataFrame)
+    """
+    logger = config['logger']
+    os.makedirs(outfolder, exist_ok=True)
+
+    # Validate the inputs before looking for the binaries: a wrong sites file
+    # or an empty ligand folder is the common mistake, and finding it out
+    # should not require SMINA to be installed first.
+    sites = pd.read_csv(sites_file)
+    if representative_type and 'representative_type' in sites.columns:
+        sites = sites[sites['representative_type'] == representative_type]
+        logger.info("Keeping only the '%s' representative of each cluster.", representative_type)
+    for column in ('center_x', 'center_y', 'center_z'):
+        if column not in sites.columns:
+            raise ValueError(f'{sites_file} has no {column} column: it must come from a '
+                             'PocketHunter run that kept the P2Rank pocket centres.')
+        sites[column] = pd.to_numeric(sites[column], errors='coerce')
+    sites = sites.dropna(subset=['center_x', 'center_y', 'center_z'])
+    if sites.empty:
+        raise ValueError(f'No pocket with a usable centre in {sites_file}.')
+    logger.info('Read %d pocket(s) to dock into from %s', len(sites), sites_file)
+
+    ligand_files = collect_ligands(ligands_path)
+    if not ligand_files:
+        raise ValueError(f'No ligand file found at {ligands_path}.')
+    logger.info('Read %d ligand(s) from %s', len(ligand_files), ligands_path)
+
+    smina = smina_executable()
+    if not (os.path.exists(smina) or shutil.which(smina)):
+        raise FileNotFoundError(
+            f'SMINA not found at {smina}. Install it and put it on PATH, or set $SMINA.')
+    obabel = obabel_executable()
+    logger.info('Docking with %s%s', smina,
+                f' (ligand/receptor preparation: {obabel})' if obabel else ' (no OpenBabel)')
+
+    # --- preparation, once per receptor and once per ligand ---------------
+    receptor_dir = os.path.join(outfolder, 'receptors')
+    ligand_dir = os.path.join(outfolder, 'ligands')
+    pose_dir = os.path.join(outfolder, 'poses')
+    for directory in (receptor_dir, ligand_dir, pose_dir):
+        os.makedirs(directory, exist_ok=True)
+
+    prepared_ligands = {}
+    for ligand_file in ligand_files:
+        name = os.path.splitext(os.path.basename(ligand_file))[0]
+        prepared = prepare_ligand(ligand_file,
+                                  os.path.join(ligand_dir, f'{name}.pdbqt'),
+                                  obabel, logger, ph=ph)
+        if prepared:
+            prepared_ligands[name] = prepared
+    if not prepared_ligands:
+        raise RuntimeError('No ligand could be prepared; nothing to dock.')
+
+    prepared_receptors = {}
+    skipped = 0
+    jobs = []
+    for _, row in sites.iterrows():
+        receptor_pdb = receptor_for_site(row, pdbfolder)
+        if receptor_pdb is None:
+            skipped += 1
+            continue
+        if receptor_pdb not in prepared_receptors:
+            stem = os.path.splitext(os.path.basename(receptor_pdb))[0]
+            prepared_receptors[receptor_pdb] = prepare_receptor(
+                receptor_pdb, os.path.join(receptor_dir, f'{stem}.pdbqt'),
+                obabel, logger, ph=ph)
+        receptor_file = prepared_receptors[receptor_pdb]
+        frame = row.get('Frame', '')
+        pocket = row.get('pocket_name', row.get('pocket_index', ''))
+        cluster = row.get('cluster', 'all')
+        rep_type = row.get('representative_type', '')
+
+        for ligand_name, ligand_file in prepared_ligands.items():
+            tag = f'{ligand_name}__{os.path.splitext(os.path.basename(receptor_pdb))[0]}__{pocket}'
+            pose_file = os.path.join(pose_dir, f'{tag}.sdf')
+            jobs.append({
+                'smina': smina, 'receptor_file': receptor_file, 'ligand_file': ligand_file,
+                'center_x': float(row['center_x']), 'center_y': float(row['center_y']),
+                'center_z': float(row['center_z']), 'box_size': float(box_size),
+                'exhaustiveness': exhaustiveness, 'num_modes': num_modes, 'seed': seed,
+                'scoring': scoring, 'pose_file': pose_file, 'timeout': timeout,
+                'record': {'ligand': ligand_name, 'cluster': cluster,
+                           'representative_type': rep_type, 'Frame': frame,
+                           'receptor': os.path.basename(receptor_pdb),
+                           'pocket_name': pocket,
+                           'center_x': float(row['center_x']),
+                           'center_y': float(row['center_y']),
+                           'center_z': float(row['center_z']),
+                           'p2rank_score': row.get('score', ''),
+                           'probability': row.get('probability', ''),
+                           'pose_file': os.path.relpath(pose_file, outfolder)}})
+    if skipped:
+        logger.warning('%d pocket(s) skipped: their conformation was not found in %s',
+                       skipped, pdbfolder)
+    if not jobs:
+        raise RuntimeError('No docking job could be built; check --pdbfolder.')
+
+    logger.info('Running %d docking job(s) (%d pocket(s) x %d ligand(s)) on %d thread(s).',
+                len(jobs), len(jobs) // max(len(prepared_ligands), 1), len(prepared_ligands),
+                numthreads)
+
+    # SMINA is an external process, so threads are enough: each one spends its
+    # time waiting on a child that holds no Python state. --cpu 1 keeps the
+    # per-job thread count at one, so numthreads is the real core count used.
+    results = []
+    with ThreadPool(processes=max(1, numthreads)) as pool:
+        for index, record in enumerate(pool.imap_unordered(run_smina_job, jobs), start=1):
+            results.append(record)
+            if index % max(1, len(jobs) // 10) == 0 or index == len(jobs):
+                logger.info('Docking progress: %d/%d (%.0f%%)',
+                            index, len(jobs), 100 * index / len(jobs))
+
+    scores = pd.DataFrame(results, columns=DOCKING_CSV_COLUMNS)
+    scores = scores.sort_values(['ligand', 'cluster', 'affinity'])
+    scores_file = os.path.join(outfolder, 'docking_scores.csv')
+    scores.to_csv(scores_file, index=False)
+    logger.info('Per-pose scores written to %s', scores_file)
+
+    failed = (scores['status'] != 'ok').sum()
+    if failed:
+        logger.warning('%d of %d docking job(s) produced no pose.', failed, len(scores))
+
+    summary = summarise_ensemble_docking(scores, logger)
+    summary_file = os.path.join(outfolder, 'ensemble_summary.csv')
+    summary.to_csv(summary_file, index=False)
+    logger.info('Ensemble summary written to %s', summary_file)
+    return scores, summary
+
+
 def full_pipeline(args, config):
     try:
         """Run the full pipeline."""
@@ -1086,6 +1478,33 @@ def cluster_pockets(args, config):
         boltzmann=args.boltzmann,
         score_column=args.score_column,
     )
+
+def dock_ensemble(args, config):
+    """Dock a ligand set into the pockets of a conformational ensemble."""
+    logger = config['logger']
+    logger.info('Starting SMINA ensemble docking.')
+    scores, summary = perform_ensemble_docking(
+        sites_file=args.sites,
+        pdbfolder=args.pdbfolder,
+        ligands_path=args.ligands,
+        outfolder=args.outfolder,
+        config=config,
+        representative_type=args.representative_type,
+        box_size=args.box_size,
+        exhaustiveness=args.exhaustiveness,
+        num_modes=args.num_modes,
+        seed=args.seed,
+        scoring=args.scoring,
+        numthreads=args.numthreads,
+        timeout=args.timeout,
+        ph=args.ph)
+    if not summary.empty:
+        best = summary.loc[summary.groupby('ligand')['best_affinity'].idxmin()]
+        for _, row in best.iterrows():
+            logger.info('%s: best %.2f kcal/mol in cluster %s (frame %s)',
+                        row['ligand'], row['best_affinity'], row['cluster'], row['best_frame'])
+    return scores, summary
+
 
 def plot_clustermap(args):
     """Generate cluster map visualization from clustering results."""
@@ -1195,6 +1614,50 @@ def build_parser():
     parser_cluster.add_argument('--hierarchical', action='store_true', help='Perform hierarchical clustering within DBSCAN clusters.')
     parser_cluster.add_argument('--overwrite', action='store_true', help='Overwrite existing output directory.')
 
+    # Ensemble docking
+    parser_dock = subparsers.add_parser(
+        "dock_ensemble",
+        help="Dock a ligand set into the pockets of a conformational ensemble with SMINA.")
+    parser_dock.add_argument("--sites", required=True,
+                             help="CSV holding the pockets to dock into: "
+                                  "cluster_representatives.csv for ensemble docking, or "
+                                  "pockets.csv to dock into every predicted pocket "
+                                  "(the same file for one structure gives the "
+                                  "single-structure control).")
+    parser_dock.add_argument("--pdbfolder", required=True,
+                             help="Folder of the conformations the pockets were found in "
+                                  "(the extract_to_pdb output).")
+    parser_dock.add_argument("--ligands", required=True,
+                             help="Ligand file, or a folder of them "
+                                  "(.sdf/.mol2/.pdb/.pdbqt/.smi).")
+    parser_dock.add_argument("--outfolder", required=True, help="Output folder.")
+    parser_dock.add_argument("--representative_type", type=str, default=None,
+                             choices=["geometric_center", "p2rank_score", "boltzmann", "medoid"],
+                             help="Dock only this kind of cluster representative "
+                                  "(default: every representative in the file).")
+    parser_dock.add_argument("--box_size", type=float, default=22.0,
+                             help="Edge of the cubic docking box, in Angstrom, centred on "
+                                  "the P2Rank pocket centre (default: 22).")
+    parser_dock.add_argument("--exhaustiveness", type=int, default=8,
+                             help="SMINA search exhaustiveness (default: 8).")
+    parser_dock.add_argument("--num_modes", type=int, default=9,
+                             help="Binding modes to write per run (default: 9).")
+    parser_dock.add_argument("--scoring", type=str, default="vina",
+                             help="SMINA scoring function (default: vina).")
+    parser_dock.add_argument("--seed", type=int, default=42,
+                             help="SMINA random seed; fixed so a run can be repeated "
+                                  "(default: 42).")
+    parser_dock.add_argument("--ph", type=float, default=7.4,
+                             help="pH used to protonate receptor and ligands (default: 7.4).")
+    parser_dock.add_argument("--timeout", type=int, default=1800,
+                             help="Seconds before one docking run is given up on "
+                                  "(default: 1800).")
+    parser_dock.add_argument("--numthreads", type=int, default=4,
+                             help="Docking runs to keep in flight; one CPU core each "
+                                  "(default: 4).")
+    parser_dock.add_argument("--overwrite", action='store_true',
+                             help="Overwrite existing output directory.")
+
     # Plot cluster map
     parser_plot = subparsers.add_parser("plot_clustermap", help="Generate cluster map visualization from clustering results.")
     parser_plot.add_argument("--infolder", type=str, help='Input folder containing clustering results (output from cluster_pockets).')
@@ -1223,6 +1686,8 @@ def main():
         detect_pockets(args, config)
     elif args.command == "cluster_pockets":
         cluster_pockets(args, config)
+    elif args.command == "dock_ensemble":
+        dock_ensemble(args, config)
     elif args.command == "plot_clustermap":
         plot_clustermap(args)
     else:
