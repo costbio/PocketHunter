@@ -496,6 +496,9 @@ def test_cli_full_pipeline_shares_the_clustering_options():
 def test_novis_no_longer_implies_compress(tmp_path, config, monkeypatch):
     """`--novis` used to tar the p2rank output and delete the folder."""
     seen = {}
+    # detect_pockets now refuses a folder with no structure in it, so give
+    # it one: this test is about which flags get forwarded, nothing else.
+    (tmp_path / "frame_0.pdb").write_text("ATOM\nEND\n")
 
     def fake_run_p2rank(pdb_list_file, output_dir, numthreads, novis, compress,
                         overwrite, config, p2rank_config=None):
@@ -567,3 +570,223 @@ def test_p2rank_is_called_without_a_shell(tmp_path, config, monkeypatch):
     assert "/opt/my tools/prank" in recorded["command"]
     assert "list with space.ds" in recorded["command"]
     assert recorded["command"][recorded["command"].index("-c") + 1] == "alphafold"
+
+
+# ==========================================
+# Ensemble docking
+# ==========================================
+
+def test_parse_smina_affinity_takes_the_best_mode():
+    """The score of a run is its best pose, whatever order SMINA printed."""
+    stdout = (
+        "mode |   affinity | dist from best mode\n"
+        "-----+------------+----------------------\n"
+        "1       -8.4       0.000      0.000\n"
+        "2       -7.9       1.234      2.345\n"
+        "3       -6.1       2.000      3.000\n")
+    assert ph.parse_smina_affinity(stdout) == -8.4
+
+
+def test_parse_smina_affinity_returns_none_without_a_pose():
+    """An empty table is 'no pose', not a score of zero."""
+    stdout = ("mode |   affinity | dist from best mode\n"
+              "-----+------------+----------------------\n")
+    assert ph.parse_smina_affinity(stdout) is None
+
+
+def test_receptor_for_site_strips_the_predictions_suffix(tmp_path):
+    """pockets.csv names the P2Rank CSV; the receptor is that name without it."""
+    pdb = tmp_path / "samples_md_equil_30.pdb"
+    pdb.write_text("ATOM\n")
+    row = {"File name": "samples_md_equil_30.pdb_predictions", "Frame": 30}
+    assert ph.receptor_for_site(row, str(tmp_path)) == str(pdb)
+
+
+def test_receptor_for_site_falls_back_to_the_frame_number(tmp_path):
+    """A missing/renamed File name must not lose the pocket: Frame still finds it."""
+    pdb = tmp_path / "traj_7.pdb"
+    pdb.write_text("ATOM\n")
+    row = {"File name": "", "Frame": 7}
+    assert ph.receptor_for_site(row, str(tmp_path)) == str(pdb)
+
+
+def test_receptor_for_site_returns_none_when_absent(tmp_path):
+    row = {"File name": "nowhere_1.pdb_predictions", "Frame": 1}
+    assert ph.receptor_for_site(row, str(tmp_path)) is None
+
+
+def test_collect_ligands_is_sorted_and_filtered(tmp_path):
+    """Run order must not depend on the filesystem, and junk must be skipped."""
+    for name in ("b.sdf", "a.smi", "notes.txt", "c.pdbqt"):
+        (tmp_path / name).write_text("x")
+    names = [os.path.basename(p) for p in ph.collect_ligands(str(tmp_path))]
+    assert names == ["a.smi", "b.sdf", "c.pdbqt"]
+
+
+def test_summarise_keeps_the_best_conformation_per_cluster(config):
+    """Ensemble docking reports the best score in a site and which frame gave it."""
+    scores = pd.DataFrame([
+        {"ligand": "CBT", "cluster": 0, "representative_type": "medoid",
+         "Frame": 10, "receptor": "f_10.pdb", "affinity": -6.2, "status": "ok"},
+        {"ligand": "CBT", "cluster": 0, "representative_type": "p2rank_score",
+         "Frame": 44, "receptor": "f_44.pdb", "affinity": -9.1, "status": "ok"},
+        {"ligand": "CBT", "cluster": 1, "representative_type": "medoid",
+         "Frame": 3, "receptor": "f_3.pdb", "affinity": -5.0, "status": "ok"},
+    ])
+    summary = ph.summarise_ensemble_docking(scores, config['logger'])
+    best = summary[summary['cluster'] == 0].iloc[0]
+    assert best['best_affinity'] == -9.1
+    assert best['best_frame'] == 44
+    assert best['n_conformations'] == 2
+    assert len(summary) == 2
+
+
+def test_summarise_ignores_failed_runs(config):
+    """A timed-out run must not be read as a score."""
+    scores = pd.DataFrame([
+        {"ligand": "L", "cluster": 0, "representative_type": "medoid", "Frame": 1,
+         "receptor": "a.pdb", "affinity": "", "status": "timeout"},
+        {"ligand": "L", "cluster": 0, "representative_type": "medoid", "Frame": 2,
+         "receptor": "b.pdb", "affinity": -7.0, "status": "ok"},
+    ])
+    summary = ph.summarise_ensemble_docking(scores, config['logger'])
+    assert len(summary) == 1
+    assert summary.iloc[0]['best_affinity'] == -7.0
+    assert summary.iloc[0]['n_conformations'] == 1
+
+
+def test_summarise_without_any_success_is_empty_not_wrong(config):
+    scores = pd.DataFrame([
+        {"ligand": "L", "cluster": 0, "representative_type": "medoid", "Frame": 1,
+         "receptor": "a.pdb", "affinity": "", "status": "no pose"}])
+    summary = ph.summarise_ensemble_docking(scores, config['logger'])
+    assert summary.empty
+
+
+def test_dock_ensemble_parser_defaults():
+    """The docking defaults are part of the method; pin them."""
+    args = ph.build_parser().parse_args(
+        ["dock_ensemble", "--sites", "s.csv", "--pdbfolder", "p",
+         "--ligands", "l", "--outfolder", "o"])
+    assert args.box_size == 22.0
+    assert args.exhaustiveness == 8
+    assert args.seed == 42
+    assert args.scoring == "vina"
+    assert args.representative_type is None
+
+
+def test_perform_ensemble_docking_rejects_sites_without_centres(tmp_path, config):
+    """A sites file from an older run has no centres; say so instead of guessing one."""
+    sites = tmp_path / "pockets.csv"
+    pd.DataFrame([{"File name": "a.pdb_predictions", "Frame": 1}]).to_csv(sites, index=False)
+    with pytest.raises(ValueError, match="center_x"):
+        ph.perform_ensemble_docking(str(sites), str(tmp_path), str(tmp_path),
+                                    str(tmp_path / "out"), config)
+
+
+def test_detect_pockets_writes_a_missing_pdb_list(tmp_path, config, monkeypatch):
+    """A folder of structures that never came from a trajectory still works."""
+    infolder = tmp_path / "structures"
+    infolder.mkdir()
+    (infolder / "xtal_0.pdb").write_text("ATOM\nEND\n")
+    recorded = {}
+
+    def fake_run_p2rank(pdb_list_file, *args, **kwargs):
+        recorded['list'] = pdb_list_file
+
+    monkeypatch.setattr(ph, 'run_p2rank', fake_run_p2rank)
+    args = ph.build_parser().parse_args(
+        ["detect_pockets", "--infolder", str(infolder),
+         "--outfolder", str(tmp_path / "out")])
+    ph.detect_pockets(args, config)
+    assert os.path.exists(recorded['list'])
+    assert "xtal_0.pdb" in open(recorded['list']).read()
+
+
+def test_detect_pockets_says_so_when_the_folder_has_no_pdb(tmp_path, config):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    args = ph.build_parser().parse_args(
+        ["detect_pockets", "--infolder", str(empty), "--outfolder", str(tmp_path / "o")])
+    with pytest.raises(FileNotFoundError, match="No PDB file"):
+        ph.detect_pockets(args, config)
+
+
+def test_find_executable_prefers_the_environment_variable(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYTOOL_PATH", "/somewhere/mytool")
+    assert ph._find_executable("mytool", "MYTOOL_PATH") == "/somewhere/mytool"
+
+
+def test_find_executable_looks_beside_the_interpreter(tmp_path, monkeypatch):
+    """A tool conda-installed next to PocketHunter is found without activation."""
+    bindir = tmp_path / "env" / "bin"
+    bindir.mkdir(parents=True)
+    tool = bindir / "obabel"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.delenv("OBABEL", raising=False)
+    monkeypatch.setattr(ph.shutil, "which", lambda name: None)
+    monkeypatch.setattr(ph.sys, "executable", str(bindir / "python"))
+    assert ph.obabel_executable() == str(tool)
+
+
+def test_obabel_executable_is_none_when_absent(monkeypatch, tmp_path):
+    monkeypatch.delenv("OBABEL", raising=False)
+    monkeypatch.setattr(ph.shutil, "which", lambda name: None)
+    monkeypatch.setattr(ph.sys, "executable", str(tmp_path / "python"))
+    assert ph.obabel_executable() is None
+
+
+def test_parse_pose_affinity_reads_the_best_tagged_pose(tmp_path):
+    """The score is read off the pose, so --quiet cannot hide it."""
+    sdf = tmp_path / "pose.sdf"
+    sdf.write_text(
+        "mol\n\n\n$$$$\n"
+        ">  <minimizedAffinity>\n-7.13003349\n\n"
+        ">  <minimizedAffinity>\n-6.40000000\n\n"
+        ">  <minimizedAffinity>\n-9.25000000\n\n")
+    assert ph.parse_pose_affinity(str(sdf)) == -9.25
+
+
+def test_parse_pose_affinity_without_a_pose_is_none(tmp_path):
+    empty = tmp_path / "empty.sdf"
+    empty.write_text("")
+    assert ph.parse_pose_affinity(str(empty)) is None
+    assert ph.parse_pose_affinity(str(tmp_path / "missing.sdf")) is None
+
+
+def test_safe_name_strips_p2rank_padding():
+    """'pocket1  ' used to become a filename with trailing spaces."""
+    assert ph.safe_name("pocket1  ") == "pocket1"
+    assert ph.safe_name(" odd/name:1 ") == "odd_name_1"
+
+
+def test_sites_without_clusters_keep_one_site_per_pocket(tmp_path, config, monkeypatch):
+    """A single-structure control must not collapse into one best number."""
+    pdbs = tmp_path / "pdbs"
+    pdbs.mkdir()
+    (pdbs / "x_0.pdb").write_text("ATOM\nEND\n")
+    ligands = tmp_path / "lig"
+    ligands.mkdir()
+    (ligands / "L.pdbqt").write_text("ATOM\n")
+    sites = tmp_path / "pockets.csv"
+    pd.DataFrame([
+        {"File name": "x_0.pdb_predictions", "Frame": 0, "pocket_name": "pocket1  ",
+         "score": 8.4, "probability": 0.4, "center_x": 1.0, "center_y": 2.0, "center_z": 3.0},
+        {"File name": "x_0.pdb_predictions", "Frame": 0, "pocket_name": "pocket2  ",
+         "score": 2.5, "probability": 0.1, "center_x": 9.0, "center_y": 9.0, "center_z": 9.0},
+    ]).to_csv(sites, index=False)
+
+    monkeypatch.setattr(ph, 'obabel_executable', lambda: None)
+    monkeypatch.setattr(ph, 'smina_executable', lambda: '/bin/sh')
+
+    def fake_dock(job):
+        record = dict(job['record'])
+        record.update(affinity=-5.0 if job['center_x'] == 1.0 else -4.0, status='ok')
+        return record
+
+    monkeypatch.setattr(ph, 'run_smina_job', fake_dock)
+    scores, summary = ph.perform_ensemble_docking(
+        str(sites), str(pdbs), str(ligands), str(tmp_path / "out"), config)
+    assert sorted(scores['cluster']) == ['pocket:pocket1', 'pocket:pocket2']
+    assert len(summary) == 2

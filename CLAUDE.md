@@ -52,6 +52,13 @@ python pockethunter.py detect_pockets --infolder path/to/pdbs --outfolder output
 python pockethunter.py cluster_pockets --infile path/to/pockets.csv --outfolder output_dir --method DBSCAN --min_prob 0.7
 ```
 
+**Dock a ligand set into the ensemble's pockets (requires SMINA):**
+```bash
+python pockethunter.py dock_ensemble --sites path/to/cluster_representatives.csv \
+    --pdbfolder path/to/pdbs --ligands path/to/ligands --outfolder docking_dir \
+    --box_size 22 --exhaustiveness 8 --seed 42 --numthreads 8
+```
+
 **Visualize clustered pockets:**
 ```bash
 python pockethunter.py plot_clustermap --infolder path/to/clustered_results
@@ -82,7 +89,20 @@ The tool implements a sequential pipeline with three core stages:
    - `get_cluster_medoids()`: Identifies representative pockets using medoid calculation
    - Optional hierarchical sub-clustering within DBSCAN clusters (`--hierarchical` flag)
 
-4. **Visualize (plot.py)**:
+4. **Dock (ensemble docking)**:
+   - `perform_ensemble_docking()`: places a cubic SMINA box on every pocket's
+     p2rank centre, in the frame of the conformation it was found in, and
+     docks every ligand into every pocket
+   - `summarise_ensemble_docking()`: reduces each (ligand, pocket cluster)
+     pair to the best affinity any conformation achieved, keeping the frame
+     that produced it
+   - Receptors and ligands are prepared once each with OpenBabel; scores are
+     read off the pose files, where SMINA tags them
+   - External binaries are found via `$SMINA` / `$OBABEL`, then `PATH`, then
+     the directory of the running interpreter (a conda env needs no
+     activation)
+
+5. **Visualize (plot.py)**:
    - `plot_clustermap()`: Creates interactive heatmaps showing residue composition per cluster
 
 ### Key Design Patterns
@@ -120,11 +140,21 @@ output_folder/
 ├── pockets/
 │   ├── pockets.csv                    # Merged predictions
 │   └── p2rank_output/                 # Raw p2rank results
-└── pocket_clusters/
-    ├── pockets_clustered.csv          # All pockets with cluster labels
-    ├── cluster_representatives.csv    # Medoid pockets only
-    └── cluster_<N>_hierarchical.csv   # Optional hierarchical results
+├── pocket_clusters/
+│   ├── pockets_clustered.csv          # All pockets with cluster labels
+│   ├── cluster_representatives.csv    # Representatives per cluster
+│   └── cluster_<N>_hierarchical.csv   # Optional hierarchical results
+└── docking/                           # dock_ensemble output
+    ├── docking_scores.csv             # One row per ligand x pocket
+    ├── ensemble_summary.csv           # Best per ligand x cluster + its frame
+    ├── poses/                         # SMINA poses, affinity tagged on each
+    ├── receptors/                     # Prepared receptor PDBQT
+    └── ligands/                       # Prepared ligand PDBQT
 ```
+
+**p2rank and Java**: p2rank 2.5 bundles a Groovy that cannot read class files
+from Java 21 or newer (`Unsupported class file major version 68`). Run it on
+Java 17.
 
 ## Common Issues
 
