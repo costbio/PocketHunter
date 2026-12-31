@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import sys
 import uuid
 from datetime import datetime
 import logging
@@ -1007,33 +1008,47 @@ DOCKING_CSV_COLUMNS = ["ligand", "cluster", "representative_type", "Frame",
 _LIGAND_EXTENSIONS = ('.sdf', '.mol2', '.mol', '.pdb', '.pdbqt', '.smi', '.smiles')
 
 
-def smina_executable():
+def _find_executable(name, env_var, extra_places=()):
     """
-    Path of the ``smina`` binary.
+    Locate a helper binary.
 
-    ``$SMINA`` wins if it is set, so a build outside the usual places can be
-    used without editing the source. Otherwise the first ``smina`` on ``PATH``
-    is taken, then ``~/opt/bin/smina``.
+    *env_var* wins, so a build outside the usual places can be used without
+    editing the source. Then ``PATH``. Then the directory of the running
+    Python: a tool conda-installed into the same environment as PocketHunter
+    is right there, and it is not on ``PATH`` unless the environment was
+    activated -- which it is not when the interpreter is called by full path,
+    the normal way to run this from a script or a scheduler.
     """
-    env = os.environ.get('SMINA')
-    if env:
-        return env
-    found = shutil.which('smina')
+    from_env = os.environ.get(env_var)
+    if from_env:
+        return from_env
+    found = shutil.which(name)
     if found:
         return found
-    return os.path.join(os.path.expanduser('~'), 'opt', 'bin', 'smina')
+    for directory in (os.path.dirname(os.path.abspath(sys.executable)),) + tuple(extra_places):
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def smina_executable():
+    """Path of the ``smina`` binary. ``$SMINA`` wins; see :func:`_find_executable`."""
+    found = _find_executable(
+        'smina', 'SMINA',
+        extra_places=(os.path.join(os.path.expanduser('~'), 'opt', 'bin'),))
+    # Return the conventional path even when nothing was found, so the caller
+    # can name it in the error it raises.
+    return found or os.path.join(os.path.expanduser('~'), 'opt', 'bin', 'smina')
 
 
 def obabel_executable():
     """Path of the ``obabel`` binary, or None when it is not installed.
 
-    ``$OBABEL`` wins if it is set. OpenBabel is optional: without it the
-    receptor PDB is handed to SMINA as it is, which skips protonation.
+    OpenBabel is optional: without it the receptor PDB is handed to SMINA as
+    it is, which skips protonation.
     """
-    env = os.environ.get('OBABEL')
-    if env:
-        return env
-    return shutil.which('obabel')
+    return _find_executable('obabel', 'OBABEL')
 
 
 def prepare_receptor(pdb_file, out_file, obabel, logger, ph=7.4):
@@ -1143,11 +1158,12 @@ def receptor_for_site(row, pdbfolder):
 
 def parse_smina_affinity(stdout):
     """
-    Best affinity, in kcal/mol, from SMINA's stdout.
+    Best affinity, in kcal/mol, from SMINA's stdout table.
 
-    SMINA prints a table of modes ordered by affinity, so the first data row
-    is the best pose. Returns None when no mode was written - an empty table
-    means the run produced no pose, which must not be read as a score of 0.
+    SMINA prints one row per binding mode. Returns None when no row was
+    found - which also happens whenever SMINA was run with ``--quiet``, so
+    this is the fallback, not the primary reading. An absent table must
+    never be read as a score of 0.
     """
     best = None
     for line in stdout.splitlines():
@@ -1157,6 +1173,49 @@ def parse_smina_affinity(stdout):
             if best is None or value < best:
                 best = value
     return best
+
+
+def parse_pose_affinity(pose_file):
+    """
+    Best affinity, in kcal/mol, from a pose file SMINA wrote.
+
+    SMINA tags every pose it writes with ``minimizedAffinity``, so the poses
+    themselves carry the scores. Reading them there, rather than scraping the
+    console, keeps the number attached to the structure it belongs to and
+    survives any change to SMINA's console output.
+
+    :return: The lowest affinity in the file, or None when it holds no pose.
+    """
+    if not os.path.exists(pose_file):
+        return None
+    best = None
+    try:
+        with open(pose_file) as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return None
+    for index, line in enumerate(lines):
+        if 'minimizedAffinity' in line and line.lstrip().startswith('>'):
+            for value_line in lines[index + 1:index + 3]:
+                try:
+                    value = float(value_line.strip())
+                except ValueError:
+                    continue
+                if best is None or value < best:
+                    best = value
+                break
+    return best
+
+
+def safe_name(text):
+    """A filename-safe version of *text*.
+
+    P2Rank pads its pocket names ("pocket1  "), and that padding used to end
+    up inside the pose filenames, where it is invisible and breaks any later
+    lookup by name.
+    """
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '_', str(text).strip())
+    return cleaned.strip('_') or 'x'
 
 
 def run_smina_job(job):
@@ -1181,8 +1240,7 @@ def run_smina_job(job):
                '--seed', str(job['seed']),
                '--scoring', job['scoring'],
                '--cpu', '1',
-               '-o', job['pose_file'],
-               '--quiet']
+               '-o', job['pose_file']]
     record = dict(job['record'])
     try:
         result = subprocess.run(command, capture_output=True, text=True,
@@ -1194,7 +1252,11 @@ def run_smina_job(job):
         record.update(affinity='', status=f'error: {error}')
         return record
 
-    affinity = parse_smina_affinity(result.stdout)
+    # The pose file is the primary source: the score is tagged on the pose
+    # it belongs to. The console table is only the fallback.
+    affinity = parse_pose_affinity(job['pose_file'])
+    if affinity is None:
+        affinity = parse_smina_affinity(result.stdout)
     if affinity is None:
         detail = (result.stderr or result.stdout).strip().splitlines()
         record.update(affinity='',
@@ -1324,12 +1386,19 @@ def perform_ensemble_docking(sites_file, pdbfolder, ligands_path, outfolder, con
                 obabel, logger, ph=ph)
         receptor_file = prepared_receptors[receptor_pdb]
         frame = row.get('Frame', '')
-        pocket = row.get('pocket_name', row.get('pocket_index', ''))
-        cluster = row.get('cluster', 'all')
+        pocket = str(row.get('pocket_name', row.get('pocket_index', ''))).strip()
+        # With clusters, a "site" is a pocket cluster: the same binding site
+        # seen across conformations. Without them -- a single structure, the
+        # control case -- each predicted pocket is its own site, so the
+        # summary still reports one row per site rather than collapsing the
+        # whole protein into a single best number.
+        cluster = row['cluster'] if 'cluster' in sites.columns else f'pocket:{pocket}'
         rep_type = row.get('representative_type', '')
 
         for ligand_name, ligand_file in prepared_ligands.items():
-            tag = f'{ligand_name}__{os.path.splitext(os.path.basename(receptor_pdb))[0]}__{pocket}'
+            tag = (f'{safe_name(ligand_name)}__'
+                   f'{safe_name(os.path.splitext(os.path.basename(receptor_pdb))[0])}__'
+                   f'{safe_name(pocket)}')
             pose_file = os.path.join(pose_dir, f'{tag}.sdf')
             jobs.append({
                 'smina': smina, 'receptor_file': receptor_file, 'ligand_file': ligand_file,
@@ -1450,7 +1519,16 @@ def detect_pockets(args, config):
     outfolder = args.outfolder
     numthreads = args.numthreads
     logger = config['logger']
-    pdb_list_file = os.path.join(infolder,'pdb_list.ds')
+    pdb_list_file = os.path.join(infolder, 'pdb_list.ds')
+    # extract_to_pdb writes this list, but detect_pockets is also the way in
+    # for a folder of structures that never came from a trajectory -- a set
+    # of crystal structures, or the single structure a control arm docks
+    # into. Write the list when it is not there instead of failing on it.
+    if not os.path.exists(pdb_list_file):
+        logger.info('No pdb_list.ds in %s; writing one from the PDB files found there.',
+                    infolder)
+        if write_pdb_list(infolder, pdb_list_file, config) is None:
+            raise FileNotFoundError(f'No PDB file in {infolder} to run P2Rank on.')
     novis = args.novis
     # --novis used to imply --compress, and compress_folder *deletes* the
     # folder it archived. Asking not to keep p2rank's visualizations therefore

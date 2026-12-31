@@ -496,6 +496,9 @@ def test_cli_full_pipeline_shares_the_clustering_options():
 def test_novis_no_longer_implies_compress(tmp_path, config, monkeypatch):
     """`--novis` used to tar the p2rank output and delete the folder."""
     seen = {}
+    # detect_pockets now refuses a folder with no structure in it, so give
+    # it one: this test is about which flags get forwarded, nothing else.
+    (tmp_path / "frame_0.pdb").write_text("ATOM\nEND\n")
 
     def fake_run_p2rank(pdb_list_file, output_dir, numthreads, novis, compress,
                         overwrite, config, p2rank_config=None):
@@ -679,3 +682,111 @@ def test_perform_ensemble_docking_rejects_sites_without_centres(tmp_path, config
     with pytest.raises(ValueError, match="center_x"):
         ph.perform_ensemble_docking(str(sites), str(tmp_path), str(tmp_path),
                                     str(tmp_path / "out"), config)
+
+
+def test_detect_pockets_writes_a_missing_pdb_list(tmp_path, config, monkeypatch):
+    """A folder of structures that never came from a trajectory still works."""
+    infolder = tmp_path / "structures"
+    infolder.mkdir()
+    (infolder / "xtal_0.pdb").write_text("ATOM\nEND\n")
+    recorded = {}
+
+    def fake_run_p2rank(pdb_list_file, *args, **kwargs):
+        recorded['list'] = pdb_list_file
+
+    monkeypatch.setattr(ph, 'run_p2rank', fake_run_p2rank)
+    args = ph.build_parser().parse_args(
+        ["detect_pockets", "--infolder", str(infolder),
+         "--outfolder", str(tmp_path / "out")])
+    ph.detect_pockets(args, config)
+    assert os.path.exists(recorded['list'])
+    assert "xtal_0.pdb" in open(recorded['list']).read()
+
+
+def test_detect_pockets_says_so_when_the_folder_has_no_pdb(tmp_path, config):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    args = ph.build_parser().parse_args(
+        ["detect_pockets", "--infolder", str(empty), "--outfolder", str(tmp_path / "o")])
+    with pytest.raises(FileNotFoundError, match="No PDB file"):
+        ph.detect_pockets(args, config)
+
+
+def test_find_executable_prefers_the_environment_variable(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYTOOL_PATH", "/somewhere/mytool")
+    assert ph._find_executable("mytool", "MYTOOL_PATH") == "/somewhere/mytool"
+
+
+def test_find_executable_looks_beside_the_interpreter(tmp_path, monkeypatch):
+    """A tool conda-installed next to PocketHunter is found without activation."""
+    bindir = tmp_path / "env" / "bin"
+    bindir.mkdir(parents=True)
+    tool = bindir / "obabel"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.delenv("OBABEL", raising=False)
+    monkeypatch.setattr(ph.shutil, "which", lambda name: None)
+    monkeypatch.setattr(ph.sys, "executable", str(bindir / "python"))
+    assert ph.obabel_executable() == str(tool)
+
+
+def test_obabel_executable_is_none_when_absent(monkeypatch, tmp_path):
+    monkeypatch.delenv("OBABEL", raising=False)
+    monkeypatch.setattr(ph.shutil, "which", lambda name: None)
+    monkeypatch.setattr(ph.sys, "executable", str(tmp_path / "python"))
+    assert ph.obabel_executable() is None
+
+
+def test_parse_pose_affinity_reads_the_best_tagged_pose(tmp_path):
+    """The score is read off the pose, so --quiet cannot hide it."""
+    sdf = tmp_path / "pose.sdf"
+    sdf.write_text(
+        "mol\n\n\n$$$$\n"
+        ">  <minimizedAffinity>\n-7.13003349\n\n"
+        ">  <minimizedAffinity>\n-6.40000000\n\n"
+        ">  <minimizedAffinity>\n-9.25000000\n\n")
+    assert ph.parse_pose_affinity(str(sdf)) == -9.25
+
+
+def test_parse_pose_affinity_without_a_pose_is_none(tmp_path):
+    empty = tmp_path / "empty.sdf"
+    empty.write_text("")
+    assert ph.parse_pose_affinity(str(empty)) is None
+    assert ph.parse_pose_affinity(str(tmp_path / "missing.sdf")) is None
+
+
+def test_safe_name_strips_p2rank_padding():
+    """'pocket1  ' used to become a filename with trailing spaces."""
+    assert ph.safe_name("pocket1  ") == "pocket1"
+    assert ph.safe_name(" odd/name:1 ") == "odd_name_1"
+
+
+def test_sites_without_clusters_keep_one_site_per_pocket(tmp_path, config, monkeypatch):
+    """A single-structure control must not collapse into one best number."""
+    pdbs = tmp_path / "pdbs"
+    pdbs.mkdir()
+    (pdbs / "x_0.pdb").write_text("ATOM\nEND\n")
+    ligands = tmp_path / "lig"
+    ligands.mkdir()
+    (ligands / "L.pdbqt").write_text("ATOM\n")
+    sites = tmp_path / "pockets.csv"
+    pd.DataFrame([
+        {"File name": "x_0.pdb_predictions", "Frame": 0, "pocket_name": "pocket1  ",
+         "score": 8.4, "probability": 0.4, "center_x": 1.0, "center_y": 2.0, "center_z": 3.0},
+        {"File name": "x_0.pdb_predictions", "Frame": 0, "pocket_name": "pocket2  ",
+         "score": 2.5, "probability": 0.1, "center_x": 9.0, "center_y": 9.0, "center_z": 9.0},
+    ]).to_csv(sites, index=False)
+
+    monkeypatch.setattr(ph, 'obabel_executable', lambda: None)
+    monkeypatch.setattr(ph, 'smina_executable', lambda: '/bin/sh')
+
+    def fake_dock(job):
+        record = dict(job['record'])
+        record.update(affinity=-5.0 if job['center_x'] == 1.0 else -4.0, status='ok')
+        return record
+
+    monkeypatch.setattr(ph, 'run_smina_job', fake_dock)
+    scores, summary = ph.perform_ensemble_docking(
+        str(sites), str(pdbs), str(ligands), str(tmp_path / "out"), config)
+    assert sorted(scores['cluster']) == ['pocket:pocket1', 'pocket:pocket2']
+    assert len(summary) == 2
